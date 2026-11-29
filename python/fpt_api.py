@@ -56,6 +56,7 @@ class FPT(BaseShotgun):
         timeout_secs: Optional[float] = None,
         connect: bool = True,
         max_workers: int = 8,
+        logged_in_user: Optional[Entity] = None,
         **kwargs: Any
     ) -> None:
         """
@@ -65,8 +66,12 @@ class FPT(BaseShotgun):
         :param timeout_secs: Connection timeout in seconds
         :param connect: Whether to establish connection immediately
         :param max_workers: Maximum number of worker threads for parallel processing
+        :param logged_in_user: The user "Me" in query fields and "Current Person" in page filters stand for,
+            e.g. {"type": "HumanUser", "id": 42}. It is kept for the connection's life, so a connection serves
+            one user; without it those conditions are left out. Can be set later as fpt.logged_in_user.
         """
         self._schema_cache: Dict[str, Dict] = {}
+        self.logged_in_user = logged_in_user or getattr(from_handle, "logged_in_user", None)
         self._max_workers = max_workers
 
         # Configure connection parameters
@@ -445,11 +450,70 @@ class FPT(BaseShotgun):
             fields=query_fields
         )
 
-    def _process_page_filters(self, filters: Dict) -> List[Union[Dict, List]]:
+    def page_layouts(self, page_id: int, user: Optional[Entity] = None) -> Dict[Optional[str], Dict[str, Any]]:
+        """
+        Read a Page's layouts with their columns and filters, the filters ready for find().
+
+        Flow shows a layout as a view of the page, and an Action Menu Item posts its name as "view".
+        A page with several layouts is keyed by each layout's name ("Shots"), the name export_page() takes as
+        layout_name; a page with a single layout is keyed by None.
+
+            >>> layouts = fpt.page_layouts(6115, user={"type": "HumanUser", "id": 42})
+            >>> shots = layouts["Shots"]
+            >>> fpt.find(shots["entity_type"], shots["default_filter"], ["code"])  # as the page is saved
+            >>> fpt.find(shots["entity_type"], shots["filters"]["NA"], ["code"])   # a saved filter
+
+        Each layout is a dict of:
+        entity_type, columns (field codes of the list),
+        default_filter (the filter the page is saved with: its saved or unsaved filter and its direct filter),
+        default_filter_name (the name of that saved filter, or None),
+        filters (every saved filter by name),
+        direct_filter (the filter panel's tick boxes, or None).
+
+        :param page_id: ID of the Page
+        :param user: The user "Current Person" stands for, e.g. {"type": "HumanUser", "id": 42}.
+            Defaults to logged_in_user; without either, conditions on "Current Person" are left out.
+        :returns: Layouts by name
+        """
+        settings = self.find_one("PageSetting", [["page", "is", {"type": "Page", "id": page_id}]], ["settings_json"])
+        if not settings:
+            raise ValueError(f"No settings for Page {page_id}")
+        return self._page_layouts(settings["settings_json"], user or self.logged_in_user)
+
+    def _page_layouts(self, settings_json: Dict, user: Optional[Entity] = None) -> Dict[Optional[str], Dict[str, Any]]:
+        """page_layouts() for a PageSetting's settings_json."""
+        children = settings_json.get("children", {})
+        names = {layout["name"]: layout.get("display_name") for layout in settings_json.get("settings", {}).get("layouts", [])}
+        if not names and "body" in children:
+            names = {"body": None}
+
+        layouts = {}
+        for key, name in names.items():
+            layout = children.get(key, {})
+            settings = layout.get("settings", {})
+            panel = settings.get("filter_panel_main_entity_type_settings") or {}
+            shown = settings.get("filters") or {}
+            # the filter the page is saved with is not repeated in page_saved_filters
+            saved = ([shown] if shown.get("filter_name") else []) + (panel.get("page_saved_filters") or [])
+            direct = self._process_page_filters(panel.get("panel_filters"), user) or None
+            layouts[name] = {
+                "entity_type": settings.get("entity_type"),
+                "columns": (layout.get("children", {}).get("list_content", {})
+                            .get("settings", {}).get("columns", [])),
+                # find() joins a list's items with "all"
+                "default_filter": self._process_page_filters(shown, user) + (direct or []),
+                "default_filter_name": shown.get("filter_name"),
+                "filters": {f["filter_name"]: self._process_page_filters(f, user) for f in saved},
+                "direct_filter": direct,
+            }
+        return layouts
+
+    def _process_page_filters(self, filters: Dict, user: Optional[Entity] = None) -> List[Union[Dict, List]]:
         """
         Process page filters into a format compatible with the FPT API.
 
         :param filters: Raw page filters
+        :param user: The user "Current Person" stands for; without it those conditions are left out
         :returns: List of processed filter conditions
         """
         if not filters or "conditions" not in filters:
@@ -496,21 +560,30 @@ class FPT(BaseShotgun):
 
             # Process individual condition
             if all(key in condition for key in ["path", "relation", "values"]):
-                # Skip empty values
-                if not condition["values"] or condition["values"][0] == "":
+                if not condition["values"]:
                     return None
 
-                value = condition["values"][0]
+                skip = object()  # a token with nothing to stand for; not False, a real value of a checkbox
 
-                # Handle entity references
-                if isinstance(value, dict):
-                    if value.get("valid") == "parent_entity_token":
+                def clean(value: Any) -> Any:
+                    # The page stores "is empty" as "" ("sg_cut_duration is"), find() needs None
+                    if value == "":
                         return None
-                    if "type" in value and "id" in value:
-                        value = {
-                            "type": value["type"],
-                            "id": value["id"]
-                        }
+                    # Handle entity references
+                    if isinstance(value, dict):
+                        # A page filter has no "Current Entity"; its token is "Current Person",
+                        # stored as {"type": "HumanUser", "id": 0, "valid": "parent_entity_token"}
+                        if value.get("valid") in ("parent_entity_token", "logged_in_user_token"):
+                            return user if value.get("type") == "HumanUser" and user else skip
+                        if "type" in value and "id" in value:
+                            return {"type": value["type"], "id": value["id"]}
+                    return value
+
+                values = [clean(v) for v in condition["values"]]
+                if any(v is skip for v in values):
+                    return None
+                # "in" and "between" take a list, the other relations one value
+                value = values if len(values) > 1 else values[0]
 
                 # Skip step conditions as they're handled separately
                 if condition["path"] == "step":
@@ -908,6 +981,8 @@ class FPT(BaseShotgun):
         if isinstance(value, dict):
             if value.get("valid") == "parent_entity_token":
                 return [path, relation, parent_entity]
+            elif value.get("valid") == "logged_in_user_token" and self.logged_in_user:
+                return [path, relation, self.logged_in_user]
             elif value.get("id") == 0:
                 return None
             else:

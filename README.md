@@ -84,6 +84,22 @@ This wrapper addresses both issues by:
     for shot in fpt.yield_page_entities(5105):
         print(shot)
 
+    # "Me" in query fields and "Current Person" in page filters stand for this user (kept for the connection)
+    fpt = FPT("https://yoursite.shotgunstudio.com", script_name="script", api_key="key",
+              logged_in_user={"type": "HumanUser", "id": 42})
+
+    # Get the layouts of a Page with their columns and filters, the filters ready for find().
+    # A layout is what Flow shows as a view of the page, and what an Action Menu Item posts as "view".
+    layouts = fpt.page_layouts(6115)
+    shots = layouts["Shots"]  # by layout name, as export_page(layout_name=...) takes it
+    print(shots["default_filter_name"], list(shots["filters"]))  # Complex ['Complex', 'TurnOver', 'NA']
+
+    # The entities as the page is saved: its saved filter and its direct filter (the filter panel's tick boxes)
+    fpt.find("Shot", shots["default_filter"], ["code"])
+
+    # Another saved filter, with or without the direct filter
+    fpt.find("Shot", shots["filters"]["NA"] + (shots["direct_filter"] or []), ["code"])
+
 
 ### API Reference
 
